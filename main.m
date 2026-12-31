@@ -1,6 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <dlfcn.h>
-#import "Lyrics.h"
+#import "OnlineLyrics.h"
 #import "Spectrum.h"
 
 @interface NSTouchBar (Presentation)
@@ -15,6 +15,13 @@ static id field(NSDictionary *d,NSString *key){
 }
 static NSString *folder(void){return [@"~/Music/LyricsX" stringByExpandingTildeInPath];}
 static NSString *track;
+static NSArray *identity;
+static HBLyrics *online;
+static BOOL netease, onlineEnabled, translated, desktopEnabled, menuLyrics, preferImported;
+static NSPanel *desktop;
+static NSTextField *desktopText;
+static NSMenuItem *source, *timingItem;
+static NSUInteger pollGeneration;
 static NSArray *rows;
 static pid_t player;
 static BOOL playing,shown,otherPlayers;
@@ -39,7 +46,10 @@ static NSData *art;
     NSDictionary *style=@{NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightMedium],NSForegroundColorAttributeName:NSColor.whiteColor};
     CGFloat length=[_line sizeWithAttributes:style].width;
     CGFloat x=(w-length)/2;
-    if(length>w)x=-MIN(length-w,MAX(0,fmod(NSDate.timeIntervalSinceReferenceDate-_since,3+(length-w)/42)-1)*42);
+    if (length>w) {
+        double elapsed=NSDate.timeIntervalSinceReferenceDate-_since;
+        x=-MIN(length-w,MAX(0,elapsed-0.65)*48);
+    }
     [NSGraphicsContext saveGraphicsState];
     NSRectClip(NSMakeRect(0,2,w,28));
     [_line drawAtPoint:NSMakePoint(x,7) withAttributes:style];
@@ -73,56 +83,122 @@ static void readRows(double duration){
         NSString *path=[[folder() stringByAppendingPathComponent:stem] stringByAppendingPathExtension:ext];
         NSString *text=[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
         if(!text)continue;
-        rows=parseLRC(text,[now.representedObject firstObject],[now.representedObject lastObject],duration);
+        rows=parseLRC(text,[now.representedObject firstObject],now.representedObject[1],duration);
         if(rows.count)break;
     }
 }
-static void update(NSDictionary *d){
-    NSString *title=field(d,@"Title"),*artist=field(d,@"Artist")?:@"";
-    if(!title.length){hide();playing=NO;return;}
-    double rate=[field(d,@"PlaybackRate") doubleValue],duration=[field(d,@"Duration") doubleValue];
+static void setCaption(NSString *line) {
+    if (![strip.line isEqual:line]) {
+        strip.line = line;
+        strip.since = NSDate.timeIntervalSinceReferenceDate;
+    }
+    strip.needsDisplay = YES;
+    NSString *small = @"";
+    if (menuLyrics && playing && line.length) {
+        NSRange range = [line rangeOfComposedCharacterSequencesForRange:NSMakeRange(0,MIN(line.length,18))];
+        small = [@" " stringByAppendingString:[line substringWithRange:range]];
+        if (NSMaxRange(range)<line.length) small = [small stringByAppendingString:@"…"];
+    }
+    if (![status.button.title isEqual:small]) {
+        status.length = small.length ? NSVariableStatusItemLength : NSSquareStatusItemLength;
+        status.button.title = small;
+    }
+    if (desktopEnabled && playing && line.length) {
+        desktopText.stringValue = line;
+        if (!desktop.isVisible) {
+            NSRect frame = NSScreen.mainScreen.visibleFrame;
+            [desktop setFrameOrigin:NSMakePoint(NSMidX(frame)-NSWidth(desktop.frame)/2, NSMinY(frame)+55)];
+            [desktop orderFrontRegardless];
+        }
+    } else if (desktop.isVisible) [desktop orderOut:nil];
+}
+
+static void clearItem(void) {
+    online=nil;
+    track=nil;
+    identity=nil;
+    rows=nil;
+    playing=NO;
+    now.title=@"等待音乐播放";
+    now.representedObject=nil;
+    source.title=@"暂无歌词";
+    [timingItem setTitle:@"歌词时间"];
+    setCaption(@"");
+    hide();
+}
+
+static void update(NSDictionary *d) {
+    NSString *title=field(d,@"Title"), *artist=field(d,@"Artist")?:@"", *album=field(d,@"Album")?:@"";
+    if (!title.length) { if (track) clearItem(); return; }
+    double rate=[field(d,@"PlaybackRate") doubleValue], duration=[field(d,@"Duration") doubleValue];
     double pos=[field(d,@"ElapsedTime") doubleValue]-rate*[field(d,@"Timestamp") timeIntervalSinceNow];
     double clock=NSDate.timeIntervalSinceReferenceDate;
-    NSString *name=[NSString stringWithFormat:@"%@ - %@",title,artist];
-    BOOL changed=![track isEqual:name];
-    if(changed){
-        track=name;adjustment=0;now.representedObject=@[title,artist];lastRead=0;
-        art=nil;cover.image=[NSImage imageWithSystemSymbolName:@"music.note" accessibilityDescription:@"音乐"];
+    id mediaID=field(d,@"ContentItemIdentifier")?:@"";
+    NSArray *key=@[title,artist,album,mediaID,@(llround(duration))];
+    BOOL changed=![identity isEqual:key];
+    if (changed) {
+        identity=key;
+        track=artist.length?[NSString stringWithFormat:@"%@ - %@",title,artist]:title;
+        adjustment=0;
+        timingItem.title=@"歌词时间";
+        now.representedObject=@[title,artist,album];
+        now.title=track;
+        rows=nil;
+        online=nil;
+        preferImported=NO;
+        lastRead=0;
+        art=nil;
+        cover.image=[NSImage imageWithSystemSymbolName:@"music.note" accessibilityDescription:@"音乐"];
     }
     NSData *image=field(d,@"ArtworkData");
-    if(image.length && ![art isEqual:image]){
-        art=image;cover.image=[[NSImage alloc] initWithData:image];
+    if (image.length && ![art isEqual:image]) {
+        art=image;
+        cover.image=[[NSImage alloc] initWithData:image];
     }
     trackDuration=duration;
-    if(clock-lastRead>2){
-        readRows(duration);lastRead=clock;
-        now.title=[track stringByAppendingString:rows.count?@"  ·  同步歌词":@"  ·  暂无匹配歌词"];
-    }
-    NSString *line=track;
-    for(NSArray *row in rows.reverseObjectEnumerator){
-        if([row[0] doubleValue]<=pos+adjustment){if([row[1] length])line=row[1];break;}
-    }
-    if(![strip.line isEqual:line]){strip.line=line;strip.since=clock;}
-    strip.progress=duration>0?MIN(1,MAX(0,pos/duration)):0;
-    strip.needsDisplay=YES;
     BOOL live=rate>0 && !(duration>0 && pos>duration+2);
-    if(live && (!playing || changed))show();
-    if(!live && playing)pausedAt=clock;
-    if(!live && clock-pausedAt>12 && shown)hide();
+    if (netease && onlineEnabled && live && !preferImported) {
+        if (!online) online=[HBLyrics new];
+        [online tick:player meta:now.representedObject duration:duration identifier:mediaID];
+    }
+    BOOL useCloud=online.original.count && !preferImported;
+    if (!useCloud && clock-lastRead>2) {
+        readRows(duration);
+        lastRead=clock;
+    }
+    BOOL awaiting=online && !online.finished && !online.attempts &&
+                  (online.resolving || online.task);
+    NSString *state=preferImported ? @"手动导入" : (online.status ?: @"本地模式");
+    if (online.songID) state=[state stringByAppendingFormat:@"  ·  ID %@",online.songID];
+    if (!useCloud && !preferImported && !awaiting) state=[state stringByAppendingString:rows.count?@"  ·  本地歌词":@"  ·  显示歌名"];
+    if (![source.title isEqual:state]) source.title=state;
+    NSArray *timed=useCloud ? online.original : (awaiting?nil:rows);
+    NSString *line=captionAt(timed, useCloud && translated ? online.translated : nil, pos+adjustment);
+    strip.progress=duration>0?MIN(1,MAX(0,pos/duration)):0;
+    BOOL resumed=live && (!playing || changed);
+    if (!live && (playing || changed)) pausedAt=clock;
+    if (!live && clock-pausedAt>12 && shown) hide();
     playing=live;
+    setCaption(line.length?line:track);
+    if (resumed) show();
     play.image=[NSImage imageWithSystemSymbolName:live?@"pause.fill":@"play.fill" accessibilityDescription:live?@"暂停":@"播放"];
 }
-static void poll(void){
+static void poll(void) {
+    NSUInteger generation=++pollGeneration;
     getPID(dispatch_get_main_queue(),^(pid_t pid){
+        if (generation!=pollGeneration) return;
         NSString *bid=[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier;
-        BOOL allowed=[bid isEqual:@"com.netease.163music"] || (otherPlayers && ( [bid isEqual:@"com.apple.Music"] || [bid isEqual:@"com.spotify.client"] ));
-        if(!allowed || player!=pid){
-            if(player)hide();
-            playing=NO;track=nil;player=0;now.title=@"等待音乐播放";
+        netease=[bid isEqual:@"com.netease.163music"];
+        BOOL allowed=netease || (otherPlayers && ([bid isEqual:@"com.apple.Music"] || [bid isEqual:@"com.spotify.client"]));
+        if (!allowed || player!=pid) {
+            if (player) clearItem();
+            player=0;
         }
-        if(!allowed)return;
+        if (!allowed) return;
         player=pid;
-        getInfo(dispatch_get_main_queue(),^(NSDictionary *d){if(player==pid)update(d);});
+        getInfo(dispatch_get_main_queue(),^(NSDictionary *d){
+            if (generation==pollGeneration && player==pid) update(d);
+        });
     });
 }
 @interface Controller:NSObject <NSApplicationDelegate>
@@ -134,7 +210,31 @@ static void poll(void){
         if(pid && pid==expected && pid==player)sendCommand((int)sender.tag,nil);
     });
 }
-- (void)toggle:(id)sender{if(shown)hide();else show();}
+- (void)toggle:(id)sender{if(shown)hide();else if(track)show();}
+- (void)option:(NSMenuItem *)sender {
+    BOOL value = !sender.state;
+    sender.state = value;
+    NSString *key = sender.representedObject;
+    [NSUserDefaults.standardUserDefaults setBool:value forKey:key];
+    if ([key isEqual:@"onlineEnabled"]) {
+        onlineEnabled = value;
+        online = nil;
+        lastRead = 0;
+        if (!value) [HBLyrics.cache removeAllObjects];
+    }
+    if ([key isEqual:@"translated"]) translated=value;
+    if ([key isEqual:@"desktop"]) desktopEnabled=value;
+    if ([key isEqual:@"menuLyrics"]) menuLyrics=value;
+    poll();
+}
+- (void)retry:(id)sender {
+    if (!track) return;
+    if (online.songID) [HBLyrics.cache removeObjectForKey:online.songID];
+    online=nil;
+    preferImported=NO;
+    lastRead=0;
+    poll();
+}
 - (void)others:(NSMenuItem *)sender{
     otherPlayers=!otherPlayers;sender.state=otherPlayers;
     [NSUserDefaults.standardUserDefaults setBool:otherPlayers forKey:@"otherPlayers"];
@@ -147,15 +247,16 @@ static void poll(void){
 }
 - (void)adjust:(NSMenuItem *)sender{
     adjustment=sender.tag ? adjustment+sender.tag*0.5 : 0;
-    sender.menu.title=[NSString stringWithFormat:@"时间修正 %+.1f 秒",adjustment];
+    timingItem.title=[NSString stringWithFormat:@"歌词时间  %+.1f 秒",adjustment];
 }
 - (void)loadLyrics:(id)sender{
     if(!track)return;
     NSString *selected=track;
+    NSArray *itemKey=identity;
     NSOpenPanel *panel=[NSOpenPanel openPanel];
     panel.message=[@"为当前歌曲选择 UTF-8 格式的 LRC 或 LRCX 文件：" stringByAppendingString:selected];
     [NSApp activateIgnoringOtherApps:YES];
-    if([panel runModal]!=NSModalResponseOK || ![selected isEqual:track])return;
+    if([panel runModal]!=NSModalResponseOK || ![itemKey isEqual:identity])return;
     NSString *text=[NSString stringWithContentsOfURL:panel.URL encoding:NSUTF8StringEncoding error:nil];
     NSArray *meta=now.representedObject;
     NSAlert *alert=[NSAlert new];
@@ -168,14 +269,14 @@ static void poll(void){
     if([NSFileManager.defaultManager fileExistsAtPath:path]){
         alert.messageText=@"替换这首歌已有的 .lrc 文件？";
         [alert addButtonWithTitle:@"取消"];[alert addButtonWithTitle:@"替换"];
-        if([alert runModal]!=NSAlertSecondButtonReturn || ![selected isEqual:track])return;
+        if([alert runModal]!=NSAlertSecondButtonReturn || ![itemKey isEqual:identity])return;
     }
     [NSFileManager.defaultManager createDirectoryAtPath:folder() withIntermediateDirectories:YES attributes:nil error:nil];
     NSError *err=nil;
     if(![text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err]){
-        [[NSAlert alertWithError:err] runModal];
+        [[NSAlert alertWithError:err] runModal];return;
     }
-    lastRead=0;
+    preferImported=YES;online=nil;lastRead=0;poll();
 }
 - (void)files:(id)sender{
     [NSFileManager.defaultManager createDirectoryAtPath:folder() withIntermediateDirectories:YES attributes:nil error:nil];
@@ -183,6 +284,30 @@ static void poll(void){
 }
 - (void)applicationWillTerminate:(NSNotification *)n{hide();}
 - (void)applicationDidFinishLaunching:(NSNotification *)n{
+    NSUserDefaults *prefs=NSUserDefaults.standardUserDefaults;
+    [prefs registerDefaults:@{@"onlineEnabled":@YES}];
+    onlineEnabled=[prefs boolForKey:@"onlineEnabled"];
+    translated=[prefs boolForKey:@"translated"];
+    desktopEnabled=[prefs boolForKey:@"desktop"];
+    menuLyrics=[prefs boolForKey:@"menuLyrics"];
+    desktop=[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,668,60)
+        styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+    desktop.opaque=NO;
+    desktop.backgroundColor=NSColor.clearColor;
+    desktop.level=NSFloatingWindowLevel;
+    desktop.ignoresMouseEvents=YES;
+    desktop.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
+    desktop.hidesOnDeactivate=NO;
+    desktop.contentView.wantsLayer=YES;
+    desktop.contentView.layer.cornerRadius=18;
+    desktop.contentView.layer.backgroundColor=[NSColor colorWithWhite:0.06 alpha:0.78].CGColor;
+    desktopText=[NSTextField labelWithString:@""];
+    desktopText.frame=NSMakeRect(16,14,636,33);
+    desktopText.font=[NSFont systemFontOfSize:23 weight:NSFontWeightSemibold];
+    desktopText.textColor=NSColor.whiteColor;
+    desktopText.alignment=NSTextAlignmentCenter;
+    desktopText.lineBreakMode=NSLineBreakByTruncatingTail;
+    [desktop.contentView addSubview:desktopText];
     bar=[NSTouchBar new];strip=[[Strip alloc] initWithFrame:NSMakeRect(0,0,380,30)];
     cover=[NSImageView new];cover.imageScaling=NSImageScaleProportionallyUpOrDown;
     [cover.widthAnchor constraintEqualToConstant:29].active=YES;
@@ -202,28 +327,47 @@ static void poll(void){
     item.view=[NSStackView stackViewWithViews:views];
     bar.templateItems=[NSSet setWithObject:item];bar.defaultItemIdentifiers=@[item.identifier];
     status=[NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    status.button.image=[NSImage imageWithSystemSymbolName:@"waveform.circle" accessibilityDescription:@"HyggeBar"];
+    NSImage *badge=[NSApp.applicationIconImage copy];
+    badge.size=NSMakeSize(21,21);
+    status.button.image=badge;
+    status.button.imagePosition=NSImageLeft;
+    status.button.accessibilityLabel=@"HyggeBar";
     status.button.toolTip=@"HyggeBar";
     NSMenu *menu=[NSMenu new];
     now=[menu addItemWithTitle:@"等待音乐播放" action:nil keyEquivalent:@""];
+    source=[menu addItemWithTitle:@"暂无歌词" action:nil keyEquivalent:@""];
+    [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"显示或收起 Touch Bar" action:@selector(toggle:) keyEquivalent:@""].target=self;
     spectrum=[menu addItemWithTitle:@"实时频谱（当前播放器音频）" action:@selector(audio:) keyEquivalent:@""];
     spectrum.target=self;
     NSMenuItem *extra=[menu addItemWithTitle:@"同时支持 Apple Music 和 Spotify" action:@selector(others:) keyEquivalent:@""];
     extra.target=self;extra.state=otherPlayers=[NSUserDefaults.standardUserDefaults boolForKey:@"otherPlayers"];
+    [menu addItem:NSMenuItem.separatorItem];
+    for (NSArray *pair in @[@[@"onlineEnabled",@"按网易云歌曲 ID 获取歌词"],
+                              @[@"translated",@"有译文时优先显示译文"],
+                              @[@"desktop",@"桌面悬浮歌词"],
+                              @[@"menuLyrics",@"菜单栏显示歌词"]]) {
+        NSMenuItem *option=[menu addItemWithTitle:pair[1] action:@selector(option:) keyEquivalent:@""];
+        option.target=self;
+        option.representedObject=pair[0];
+        option.state=[prefs boolForKey:pair[0]];
+    }
+    [menu addItemWithTitle:@"重新匹配当前歌曲" action:@selector(retry:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:@"为当前歌曲导入歌词…" action:@selector(loadLyrics:) keyEquivalent:@""].target=self;
     NSMenu *timing=[[NSMenu alloc] initWithTitle:@"歌词时间"];
     for(NSNumber *n in @[@1,@(-1),@0]){
         NSMenuItem *m=[timing addItemWithTitle:@{@1:@"提前 0.5 秒",@(-1):@"延后 0.5 秒",@0:@"恢复原始时间"}[n] action:@selector(adjust:) keyEquivalent:@""];
         m.tag=n.intValue;m.target=self;
     }
-    [menu addItemWithTitle:@"歌词时间" action:nil keyEquivalent:@""].submenu=timing;
+    timingItem=[menu addItemWithTitle:@"歌词时间" action:nil keyEquivalent:@""];
+    timingItem.submenu=timing;
     [menu addItemWithTitle:@"打开本地歌词目录" action:@selector(files:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"退出 HyggeBar" action:@selector(terminate:) keyEquivalent:@"q"];
     status.menu=menu;
     poll();
-    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t){poll();}];
+    NSTimer *refresh=[NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t){poll();}];
+    [NSRunLoop.mainRunLoop addTimer:refresh forMode:NSRunLoopCommonModes];
     [NSTimer scheduledTimerWithTimeInterval:0.06 repeats:YES block:^(NSTimer *t){
         if(shown && (tap || strip.line.length>20))strip.needsDisplay=YES;
     }];
