@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.hyggebar</string>
+<key>CFBundleExecutable</key><string>HyggeBar</string>
+<key>CFBundleName</key><string>HyggeBar</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>LSUIElement</key><true/>
+<key>LSMinimumSystemVersion</key><string>14.4</string>
+<key>NSAudioCaptureUsageDescription</key><string>仅分析当前音乐播放器的音频以绘制实时频谱，不存储或上传。</string>
+</dict></plist>
