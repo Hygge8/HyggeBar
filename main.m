@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <dlfcn.h>
 #import "OnlineLyrics.h"
+#import "LocalPlayback.h"
 #import "Spectrum.h"
 
 @interface NSTouchBar (Presentation)
@@ -22,6 +23,12 @@ static NSPanel *desktop;
 static NSTextField *desktopText;
 static NSMenuItem *source, *timingItem;
 static NSUInteger pollGeneration;
+static BOOL localMode;
+static pid_t localPID;
+static double lastSnapshot, retrySystemAt;
+static dispatch_queue_t playbackQueue;
+static HBLocalPlayer *localPlayer;
+static BOOL sampling, awaitingSystem;
 static NSArray *rows;
 static pid_t player;
 static BOOL playing,shown,otherPlayers;
@@ -171,6 +178,7 @@ static void update(NSDictionary *d) {
     NSString *state=preferImported ? @"手动导入" : (online.status ?: @"本地模式");
     if (online.songID) state=[state stringByAppendingFormat:@"  ·  ID %@",online.songID];
     if (!useCloud && !preferImported && !awaiting) state=[state stringByAppendingString:rows.count?@"  ·  本地歌词":@"  ·  显示歌名"];
+    if (localMode) state=[@"兼容模式  ·  " stringByAppendingString:state];
     if (![source.title isEqual:state]) source.title=state;
     NSArray *timed=useCloud ? online.original : (awaiting?nil:rows);
     NSString *line=captionAt(timed, useCloud && translated ? online.translated : nil, pos+adjustment);
@@ -183,21 +191,100 @@ static void update(NSDictionary *d) {
     if (resumed) show();
     play.image=[NSImage imageWithSystemSymbolName:live?@"pause.fill":@"play.fill" accessibilityDescription:live?@"暂停":@"播放"];
 }
+static pid_t neteasePID(void) {
+    return [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.netease.163music"].firstObject.processIdentifier;
+}
+
+static void selectPlayer(pid_t pid, BOOL isNetEase, BOOL local) {
+    if (player!=pid || localMode!=local) {
+        if (player || track) clearItem();
+        player=pid;
+        localMode=local;
+    }
+    netease=isNetEase;
+}
+
+static void pollLocal(void) {
+    if (sampling) return;
+    pid_t pid=neteasePID();
+    if (!pid) {
+        selectPlayer(0,NO,NO);
+        localPID=0;
+        return;
+    }
+    if (pid!=localPID) {
+        localPID=pid;
+        lastSnapshot=0;
+        localPlayer=[HBLocalPlayer new];
+    }
+    HBLocalPlayer *reader=localPlayer;
+    sampling=YES;
+    dispatch_async(playbackQueue, ^{
+        @autoreleasepool {
+            NSDictionary *snapshot=[reader snapshot:pid];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                sampling=NO;
+                if (reader!=localPlayer || pid!=neteasePID()) return;
+                double t=NSProcessInfo.processInfo.systemUptime;
+                if (!snapshot) {
+                    // Allow a short gap while NetEase swaps playback descriptors.
+                    if (t-lastSnapshot>1.25) selectPlayer(0,NO,NO);
+                    return;
+                }
+                lastSnapshot=t;
+                selectPlayer(pid,YES,YES);
+                update(snapshot);
+            });
+        }
+    });
+}
+
 static void poll(void) {
+    if (awaitingSystem) return;
+    if (!getPID || !getInfo || NSProcessInfo.processInfo.systemUptime<retrySystemAt) {
+        pollLocal();
+        return;
+    }
+    if (sampling) return;
     NSUInteger generation=++pollGeneration;
+    // Only poll the system interface when it supplies usable metadata.
+    // Fall back on empty results or a callback timeout.
+    awaitingSystem=YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,800*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        if (generation==pollGeneration && awaitingSystem) {
+            ++pollGeneration;
+            awaitingSystem=NO;
+            retrySystemAt=NSProcessInfo.processInfo.systemUptime+10;
+            pollLocal();
+        }
+    });
     getPID(dispatch_get_main_queue(),^(pid_t pid){
         if (generation!=pollGeneration) return;
         NSString *bid=[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier;
-        netease=[bid isEqual:@"com.netease.163music"];
-        BOOL allowed=netease || (otherPlayers && ([bid isEqual:@"com.apple.Music"] || [bid isEqual:@"com.spotify.client"]));
-        if (!allowed || player!=pid) {
-            if (player) clearItem();
-            player=0;
+        BOOL isNetEase=[bid isEqual:@"com.netease.163music"];
+        if (pid<=0 || !bid) {
+            awaitingSystem=NO;
+            retrySystemAt=NSProcessInfo.processInfo.systemUptime+(neteasePID()?20:1);
+            pollLocal();
+            return;
         }
-        if (!allowed) return;
-        player=pid;
+        if (!isNetEase && !(otherPlayers && ([bid isEqual:@"com.apple.Music"] || [bid isEqual:@"com.spotify.client"]))) {
+            awaitingSystem=NO;
+            retrySystemAt=0;
+            selectPlayer(0,NO,NO);
+            return;
+        }
         getInfo(dispatch_get_main_queue(),^(NSDictionary *d){
-            if (generation==pollGeneration && player==pid) update(d);
+            if (generation!=pollGeneration) return;
+            awaitingSystem=NO;
+            if (![field(d,@"Title") length] && isNetEase) {
+                retrySystemAt=NSProcessInfo.processInfo.systemUptime+20;
+                pollLocal();
+                return;
+            }
+            retrySystemAt=0;
+            selectPlayer(pid,isNetEase,NO);
+            update(d);
         });
     });
 }
@@ -205,6 +292,14 @@ static void poll(void) {
 @end
 @implementation Controller
 - (void)command:(NSButton *)sender{
+    if (!sendCommand || !player) return;
+    if (localMode) {
+        // Metadata may be unavailable even when system transport commands are supported.
+        if (player==neteasePID() && NSProcessInfo.processInfo.systemUptime-lastSnapshot<1.0 &&
+            (playing || NSDate.timeIntervalSinceReferenceDate-pausedAt<12))
+            sendCommand((int)sender.tag,nil);
+        return;
+    }
     pid_t expected=player;
     getPID(dispatch_get_main_queue(),^(pid_t pid){
         if(pid && pid==expected && pid==player)sendCommand((int)sender.tag,nil);
@@ -365,6 +460,7 @@ static void poll(void) {
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"退出 HyggeBar" action:@selector(terminate:) keyEquivalent:@"q"];
     status.menu=menu;
+    playbackQueue=dispatch_queue_create("local.hyggebar.playback",DISPATCH_QUEUE_SERIAL);
     poll();
     NSTimer *refresh=[NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t){poll();}];
     [NSRunLoop.mainRunLoop addTimer:refresh forMode:NSRunLoopCommonModes];
@@ -375,11 +471,12 @@ static void poll(void) {
 @end
 int main(int argc,char **argv){@autoreleasepool{
     void *mr=dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",RTLD_LAZY);
-    if(!mr)return 1;
-    getPID=dlsym(mr,"MRMediaRemoteGetNowPlayingApplicationPID");
-    getInfo=dlsym(mr,"MRMediaRemoteGetNowPlayingInfo");
-    sendCommand=dlsym(mr,"MRMediaRemoteSendCommand");
-    if(!getPID||!getInfo||!sendCommand||![NSTouchBar respondsToSelector:@selector(presentSystemModalTouchBar:systemTrayItemIdentifier:)])return 2;
+    if(mr){
+        getPID=dlsym(mr,"MRMediaRemoteGetNowPlayingApplicationPID");
+        getInfo=dlsym(mr,"MRMediaRemoteGetNowPlayingInfo");
+        sendCommand=dlsym(mr,"MRMediaRemoteSendCommand");
+    }
+    if(![NSTouchBar respondsToSelector:@selector(presentSystemModalTouchBar:systemTrayItemIdentifier:)])return 2;
     [NSApplication sharedApplication];
     Controller * __attribute__((objc_precise_lifetime)) c=[Controller new];
     NSApp.delegate=c;[NSApp run];return 0;

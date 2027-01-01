@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import "OnlineLyrics.h"
+#import "LocalPlayback.h"
 #import "Spectrum.h"
 
 static void testIdentity(void) {
@@ -28,7 +29,15 @@ static void testIdentity(void) {
         assert(sqlite3_step(stmt)==SQLITE_DONE);
         sqlite3_finalize(stmt);
     }
+    // The live playback ID must win over the most recent history row.
+    assert(sqlite3_exec(db,"CREATE TABLE historyTracks AS SELECT id,jsonStr,123456 AS playtime FROM dbTrack WHERE id='303'",NULL,NULL,NULL)==SQLITE_OK);
     sqlite3_close(db);
+    NSDictionary *first=localTrack(path,@"301");
+    NSDictionary *second=localTrack(path,@"303");
+    assert([first[@"duration"] intValue]==100 && [first[@"artist"] isEqual:@"A / B"]);
+    assert([first[@"start"] doubleValue]==0 && [second[@"duration"] intValue]==123);
+    assert(fabs([second[@"start"] doubleValue]-123.456)<0.001);
+    assert(!localTrack(path,@"304"));
     NSArray *meta=@[@"Test",@"A / B",@"Studio"];
     NSSet *active=[NSSet setWithArray:@[@"301",@"303"]];
     assert([verifiedID(active,path,meta,100.1) isEqual:@"301"]);
@@ -38,6 +47,35 @@ static void testIdentity(void) {
     assert(!verifiedID(active,path,meta,110));
     assert(!verifiedID([NSSet set],path,meta,100));
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+}
+
+static void testLocalClock(void) {
+    HBClock clock={0};
+    NSArray *initial=@[@560000,@4000000,@320]; // 14 s of data read, 10 s actually played.
+    advanceClock(&clock,1,10,100,initial,YES);
+    assert(clock.moving && clock.position==10);
+    advanceClock(&clock,2,11,100,initial,YES);
+    assert(clock.position==11);
+    advanceClock(&clock,2.25,11.25,100,initial,NO);
+    advanceClock(&clock,3,12,100,initial,NO);
+    assert(!clock.moving && clock.position==11);
+    advanceClock(&clock,4,13,100,initial,YES);
+    advanceClock(&clock,5,14,100,initial,YES);
+    assert(clock.moving && clock.position==12);
+    advanceClock(&clock,5.25,14.25,100,@[@2560000,@4000000,@320],YES);
+    assert(fabs(clock.position-60)<1);
+    advanceClock(&clock,5.5,14.5,100,@[@360000,@4000000,@320],YES);
+    assert(fabs(clock.position-5)<1);
+    // Core Audio may keep the device open briefly after pausing.
+    for(int i=0;i<18;i++)
+        advanceClock(&clock,5.75+i*0.25,15+i*0.25,100,@[@360000,@4000000,@320],YES);
+    assert(!clock.moving);
+    // Track change: ignore an empty cursor and stale previous-play timestamps.
+    clock=(HBClock){0};
+    advanceClock(&clock,11,999,100,@[@0,@0,@320],YES);
+    assert(!clock.initialized);
+    advanceClock(&clock,12,999,100,@[@160000,@4000000,@320],YES);
+    assert(clock.moving && clock.position<1);
 }
 
 static void testLyrics(void) {
@@ -80,10 +118,11 @@ static void testLyrics(void) {
 
 int main(void) { @autoreleasepool {
     testIdentity();
+    testLocalClock();
     testLyrics();
     float x[4800];
     for(int i=0;i<4800;i++) x[i]=0.05*sin(2*M_PI*640*i/48000);
     analyze(x,4800,48000);
     assert(bands[3]>0.4 && bands[2]<0.05);
-    puts("Song identity, lyrics, timing, cache and spectrum tests passed");
+    puts("Song identity, compatibility playback, pause, seek, lyrics, cache and spectrum tests passed");
 }}

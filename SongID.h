@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <libproc.h>
+#import <fcntl.h>
 #import <sqlite3.h>
 
 // The media item identifier may be a per-play UUID. Never turn digits inside a UUID into a song ID.
@@ -20,24 +21,28 @@ static NSString *cacheID(NSString *path, NSString *directory) {
     return parts.count >= 3 ? numericID(parts.firstObject) : nil;
 }
 
-// Inspect file names only, scoped to the active NetEase process. No audio is opened or decoded.
-static NSSet *openedIDs(pid_t pid, NSString *root) {
+// Read descriptor metadata only. Skip the write-only download/preload handles.
+// Each value holds the read position, current file length and nominal kbps.
+static NSDictionary *playbackCursors(pid_t pid, NSString *root) {
     NSString *directory = [root stringByAppendingPathComponent:@"Caches/online_play_cache"];
     int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
-    if (bytes <= 0 || bytes > 16*1024*1024) return [NSSet set];
+    if (bytes <= 0 || bytes > 16*1024*1024) return @{};
     NSMutableData *buffer = [NSMutableData dataWithLength:bytes*2];
     struct proc_fdinfo *fds = buffer.mutableBytes;
     int length = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, bytes*2);
-    NSMutableSet *ids = [NSMutableSet set];
+    NSMutableDictionary *cursors = [NSMutableDictionary dictionary];
     for (int i = 0; i < length/(int)sizeof(*fds); i++) {
         if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE) continue;
         struct vnode_fdinfowithpath v = {0};
         if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &v, sizeof v) != sizeof v) continue;
-        if (!strstr(v.pvip.vip_path, "/online_play_cache/")) continue;
-        NSString *candidate = cacheID([NSString stringWithUTF8String:v.pvip.vip_path], directory);
-        if (candidate) [ids addObject:candidate];
+        if (!(v.pfi.fi_openflags & FREAD) || !strstr(v.pvip.vip_path, "/online_play_cache/")) continue;
+        NSString *path = [NSString stringWithUTF8String:v.pvip.vip_path];
+        NSString *candidate = cacheID(path, directory);
+        if (!candidate || v.pfi.fi_offset < 0) continue;
+        NSArray *parts = [path.lastPathComponent componentsSeparatedByString:@"-_-_"];
+        cursors[candidate] = @[@(v.pfi.fi_offset), @(v.pvip.vip_vi.vi_stat.vst_size), @([parts[1] intValue])];
     }
-    return ids;
+    return cursors;
 }
 
 static NSString *canonical(NSString *s) {
@@ -103,7 +108,7 @@ static inline NSString *currentID(pid_t pid, NSArray *meta, double duration, id 
     NSString *root = [@"~/Library/Application Support/com.netease.163music" stringByExpandingTildeInPath];
     NSString *db = [root stringByAppendingPathComponent:@"Documents/storage/sqlite_storage.sqlite3"];
     NSString *direct = numericID(mediaIdentifier);
-    NSSet *ids = openedIDs(pid, root);
+    NSSet *ids = [NSSet setWithArray:playbackCursors(pid, root).allKeys];
     if (!ids.count && direct) ids = [NSSet setWithObject:direct];
     return verifiedID(ids, db, meta, duration);
 }
