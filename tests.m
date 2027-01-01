@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import "OnlineLyrics.h"
 #import "LocalPlayback.h"
+#import "Transport.h"
 #import "Spectrum.h"
 
 static void testIdentity(void) {
@@ -78,6 +79,28 @@ static void testLocalClock(void) {
     assert(clock.moving && clock.position<1);
 }
 
+static void testTransport(void) {
+    HBTransport intent={0};
+    assert(displayedPlayback(&intent,YES,0));
+    requestPlayback(&intent,NO,1,3);
+    assert(!displayedPlayback(&intent,YES,1.1)); // Stale sample after pause.
+    requestPlayback(&intent,YES,1.2,3);          // Rapid second tap.
+    assert(displayedPlayback(&intent,NO,1.3));
+    assert(displayedPlayback(&intent,YES,1.9) && !intent.pending);
+    assert(!displayedPlayback(&intent,NO,2));    // Pause outside the Touch Bar.
+    requestPlayback(&intent,YES,3,2);
+    assert(!displayedPlayback(&intent,NO,5.1) && !intent.pending);
+    HBClock c={0};
+    NSArray *cursor=@[@560000,@4000000,@320];
+    advanceClock(&c,10,10,100,cursor,YES);
+    clockCommand(&c,NO,10.05);
+    advanceClock(&c,10.25,10.25,100,cursor,YES);
+    assert(!c.moving && c.position==10);        // Audio device still running.
+    clockCommand(&c,YES,10.5);
+    advanceClock(&c,10.75,10.75,100,cursor,YES);
+    assert(c.moving && fabs(c.position-10.25)<0.001);
+}
+
 static void testLyrics(void) {
     NSArray *r=parseLRC(@"[ti:T]\n[ar:A]\n[offset:250]\n[00:01.50][00:02]Test",@"T",@"A",10);
     assert(r.count==2 && [r[0][0] doubleValue]==1.25 && [r[1][0] doubleValue]==1.75);
@@ -119,10 +142,11 @@ static void testLyrics(void) {
 int main(void) { @autoreleasepool {
     testIdentity();
     testLocalClock();
+    testTransport();
     testLyrics();
     float x[4800];
     for(int i=0;i<4800;i++) x[i]=0.05*sin(2*M_PI*640*i/48000);
     analyze(x,4800,48000);
     assert(bands[3]>0.4 && bands[2]<0.05);
-    puts("Song identity, compatibility playback, pause, seek, lyrics, cache and spectrum tests passed");
+    puts("Song identity, compatibility playback, transport feedback, pause, seek, lyrics, cache and spectrum tests passed");
 }}

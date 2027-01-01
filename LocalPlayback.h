@@ -61,8 +61,17 @@ static NSDictionary *localTrack(NSString *dbPath, NSString *songID) {
 
 typedef struct {
     BOOL initialized, output, moving;
-    double position, lastTick, lastRead, previousCursor, lead;
+    double position, lastTick, lastRead, previousCursor, lead, stallWindow;
 } HBClock;
+
+// Apply a successful local transport command in the same queue as the next sample.
+// A new read or an output restart can subsequently correct the predicted state.
+static void clockCommand(HBClock *c, BOOL resume, double now) {
+    if (!c->initialized) return;
+    c->moving = resume;
+    c->lastTick = now;
+    c->lastRead = resume ? now : -1e9;
+}
 
 // Model the prefetch window instead of snapping the lyric to each buffered block.
 static void advanceClock(HBClock *c, double now, double age, double duration, NSArray *cursor, BOOL output) {
@@ -104,7 +113,9 @@ static void advanceClock(HBClock *c, double now, double age, double duration, NS
         if (output && !c->output) c->lastRead = now;
     }
     c->position = MIN(duration,MAX(0,c->position));
-    c->moving = output && c->position<duration && (atEnd || now-c->lastRead < MAX(3.5,block+1.5));
+    c->stallWindow = MAX(2.0,block+0.9);
+    c->moving = output && c->position<duration &&
+        ((atEnd && c->lastRead>=0) || now-c->lastRead<c->stallWindow);
     c->initialized = YES;
     c->output = output;
     c->lastTick = now;
@@ -119,9 +130,13 @@ static void advanceClock(HBClock *c, double now, double age, double duration, NS
     double _firstSeen;
 }
 - (NSDictionary *)snapshot:(pid_t)pid;
+- (void)commandForSong:(NSString *)song resume:(BOOL)resume at:(double)now;
 @end
 
 @implementation HBLocalPlayer
+- (void)commandForSong:(NSString *)song resume:(BOOL)resume at:(double)now {
+    if ([_song isEqual:song]) clockCommand(&_clock,resume,now);
+}
 - (NSDictionary *)snapshot:(pid_t)pid {
     if (!pid) return nil;
     NSString *root = [@"~/Library/Application Support/com.netease.163music" stringByExpandingTildeInPath];
@@ -149,7 +164,8 @@ static void advanceClock(HBClock *c, double now, double age, double duration, NS
     advanceClock(&_clock,t,age,[_track[@"duration"] doubleValue],
                  cursors[song],processIsPlaying(pid));
     if (!_clock.initialized) return nil;
-    return @{@"kMRMediaRemoteNowPlayingInfoTitle":_track[@"title"],
+    return @{@"HBStallWindow":@(_clock.stallWindow),
+             @"kMRMediaRemoteNowPlayingInfoTitle":_track[@"title"],
              @"kMRMediaRemoteNowPlayingInfoArtist":_track[@"artist"],
              @"kMRMediaRemoteNowPlayingInfoAlbum":_track[@"album"],
              @"kMRMediaRemoteNowPlayingInfoDuration":_track[@"duration"],

@@ -2,6 +2,7 @@
 #import <dlfcn.h>
 #import "OnlineLyrics.h"
 #import "LocalPlayback.h"
+#import "Transport.h"
 #import "Spectrum.h"
 
 @interface NSTouchBar (Presentation)
@@ -32,6 +33,9 @@ static BOOL sampling, awaitingSystem;
 static NSArray *rows;
 static pid_t player;
 static BOOL playing,shown,otherPlayers;
+static HBTransport transport;
+static double feedbackTimeout;
+
 static NSTouchBar *bar;
 static NSStatusItem *status;
 static NSButton *play;
@@ -120,7 +124,15 @@ static void setCaption(NSString *line) {
     } else if (desktop.isVisible) [desktop orderOut:nil];
 }
 
+static void renderPlayback(BOOL live) {
+    NSString *label=live?@"暂停":@"播放";
+    play.image=[NSImage imageWithSystemSymbolName:live?@"pause.fill":@"play.fill" accessibilityDescription:label];
+    play.accessibilityLabel=label;
+    play.needsDisplay=YES;
+}
+
 static void clearItem(void) {
+    transport=(HBTransport){0};
     online=nil;
     track=nil;
     identity=nil;
@@ -145,6 +157,7 @@ static void update(NSDictionary *d) {
     BOOL changed=![identity isEqual:key];
     if (changed) {
         identity=key;
+        transport=(HBTransport){0};
         track=artist.length?[NSString stringWithFormat:@"%@ - %@",title,artist]:title;
         adjustment=0;
         timingItem.title=@"歌词时间";
@@ -163,7 +176,10 @@ static void update(NSDictionary *d) {
         cover.image=[[NSImage alloc] initWithData:image];
     }
     trackDuration=duration;
-    BOOL live=rate>0 && !(duration>0 && pos>duration+2);
+    feedbackTimeout=localMode ? MAX(1.25,[d[@"HBStallWindow"] doubleValue]+0.55) : 1.25;
+    BOOL live=displayedPlayback(&transport,rate>0 && !(duration>0 && pos>duration+2),
+                                NSProcessInfo.processInfo.systemUptime);
+    if (transport.pending && !live && rate>0) pos=strip.progress*duration;
     if (netease && onlineEnabled && live && !preferImported) {
         if (!online) online=[HBLyrics new];
         [online tick:player meta:now.representedObject duration:duration identifier:mediaID];
@@ -186,10 +202,10 @@ static void update(NSDictionary *d) {
     BOOL resumed=live && (!playing || changed);
     if (!live && (playing || changed)) pausedAt=clock;
     if (!live && clock-pausedAt>12 && shown) hide();
+    if (changed || live!=playing) renderPlayback(live);
     playing=live;
     setCaption(line.length?line:track);
     if (resumed) show();
-    play.image=[NSImage imageWithSystemSymbolName:live?@"pause.fill":@"play.fill" accessibilityDescription:live?@"暂停":@"播放"];
 }
 static pid_t neteasePID(void) {
     return [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.netease.163music"].firstObject.processIdentifier;
@@ -228,7 +244,8 @@ static void pollLocal(void) {
                 double t=NSProcessInfo.processInfo.systemUptime;
                 if (!snapshot) {
                     // Allow a short gap while NetEase swaps playback descriptors.
-                    if (t-lastSnapshot>1.25) selectPlayer(0,NO,NO);
+                    BOOL paused=localMode && !playing && NSDate.timeIntervalSinceReferenceDate-pausedAt<12;
+                    if (!paused && t-lastSnapshot>1.25) selectPlayer(0,NO,NO);
                     return;
                 }
                 lastSnapshot=t;
@@ -288,21 +305,40 @@ static void poll(void) {
         });
     });
 }
+static void performTransport(int command) {
+    if (!sendCommand) return;
+    BOOL accepted=sendCommand(command,nil);
+    if (!accepted || command!=2) return;
+    double t=NSProcessInfo.processInfo.systemUptime;
+    BOOL target=!playing;
+    requestPlayback(&transport,target,t,feedbackTimeout);
+    playing=target;
+    if (!target) pausedAt=NSDate.timeIntervalSinceReferenceDate;
+    renderPlayback(target);
+    if (localMode) {
+        HBLocalPlayer *reader=localPlayer;
+        NSString *song=identity[3];
+        dispatch_async(playbackQueue, ^{ [reader commandForSong:song resume:target at:t]; });
+    }
+}
+
 @interface Controller:NSObject <NSApplicationDelegate>
 @end
 @implementation Controller
 - (void)command:(NSButton *)sender{
-    if (!sendCommand || !player) return;
+    if (!player || !track) return;
+    int command=(int)sender.tag;
     if (localMode) {
-        // Metadata may be unavailable even when system transport commands are supported.
-        if (player==neteasePID() && NSProcessInfo.processInfo.systemUptime-lastSnapshot<1.0 &&
-            (playing || NSDate.timeIntervalSinceReferenceDate-pausedAt<12))
-            sendCommand((int)sender.tag,nil);
+        BOOL paused=!playing && NSDate.timeIntervalSinceReferenceDate-pausedAt<12;
+        BOOL fresh=NSProcessInfo.processInfo.systemUptime-lastSnapshot<1.0;
+        if (player==neteasePID() && ((fresh && playing) || (paused && (fresh || command==2))))
+            performTransport(command);
         return;
     }
     pid_t expected=player;
+    NSArray *item=identity;
     getPID(dispatch_get_main_queue(),^(pid_t pid){
-        if(pid && pid==expected && pid==player)sendCommand((int)sender.tag,nil);
+        if(pid && pid==expected && pid==player && [identity isEqual:item]) performTransport(command);
     });
 }
 - (void)toggle:(id)sender{if(shown)hide();else if(track)show();}
